@@ -204,6 +204,9 @@ cpu_alert_type write_siocnt(u16 value) {
   // Update reg with its new value
   write_ioreg(REG_SIOCNT, newval);
 
+  if (serial_mode == SERIAL_MODE_RFU && rfu_consume_pending_send())
+    return CPU_ALERT_HALT;
+
   return CPU_ALERT_NONE;
 }
 
@@ -211,6 +214,12 @@ cpu_alert_type write_siocnt(u16 value) {
 u32 serial_next_event() {
   if (serial_mode == SERIAL_MODE_LINK_CABLE)
     return link_sio_next_event();
+  if (serial_mode == SERIAL_MODE_RFU && rfu_link_is_attached()) {
+    u32 rfu_ev = rfu_next_event();
+    if (serial_irq_cycles)
+      return MIN(serial_irq_cycles, rfu_ev);
+    return rfu_ev;
+  }
   if (serial_irq_cycles)
     return serial_irq_cycles;
   return ~0U;
