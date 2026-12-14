@@ -68,6 +68,9 @@ u16 rfu_get_host_devid(void);
 u16 rfu_get_client_devid(void);
 u16 rfu_get_client_host_devid(void);
 const struct link_bus_state *rfu_get_link_bus(void);
+bool rfu_check_savestate(const u8 *src);
+bool rfu_read_savestate(const u8 *src);
+unsigned rfu_write_savestate(u8 *dst, unsigned max_bytes);
 
 // Serial implementations
 void serialproto_reset(void);
