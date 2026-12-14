@@ -1,5 +1,5 @@
 /* Link bus & GBA serial regression harness.
- * Usage: link_test <bus|serial_fix|sio_multi|sio_normal|sio_gpio|sio_topo> */
+ * Usage: link_test <bus|serial_fix|sio_multi|sio_normal|sio_gpio|sio_topo|sio_state> */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2789,6 +2789,572 @@ static void test_sio_hotplug_renumber_and_release(void)
    link_sio_close();
 }
 
+static void state_boot_rom(void)
+{
+   struct retro_game_info gi;
+   write_test_arm_rom();
+   memset(&gi, 0, sizeof(gi));
+   gi.path = LINK_TEST_ROM_PATH;
+
+   retro_set_environment(core_env_cb);
+   retro_set_video_refresh(core_video_cb);
+   retro_set_audio_sample(core_audio_cb);
+   retro_set_audio_sample_batch(core_audio_batch_cb);
+   retro_set_input_poll(core_poll_cb);
+   retro_set_input_state(core_state_cb);
+   retro_init();
+   if (!retro_load_game(&gi))
+   {
+      printf("FAIL state_boot_rom retro_load_game\n");
+      exit(2);
+   }
+}
+
+static void state_shutdown_rom(void)
+{
+   retro_unload_game();
+   retro_deinit();
+   remove(LINK_TEST_ROM_PATH);
+}
+
+static void state_save_console(struct net_bus *net, unsigned idx, u8 *buf)
+{
+   g_net = net;
+   net_con_enter(net, idx);
+   link_sio_set_active_ctx(&net->cons[idx].sio);
+   gba_save_state(buf);
+   link_sio_set_active_ctx(NULL);
+   net_con_leave(net, idx);
+}
+
+static bool state_load_console(struct net_bus *net, unsigned idx, const u8 *buf)
+{
+   bool ok;
+   g_net = net;
+   net_con_enter(net, idx);
+   link_sio_set_active_ctx(&net->cons[idx].sio);
+   ok = gba_load_state(buf);
+   link_sio_set_active_ctx(NULL);
+   net_con_leave(net, idx);
+   return ok;
+}
+
+static void state_snapshot_slots(const struct net_bus *net,
+      struct net_slot *saved_slots)
+{
+   memcpy(saved_slots, net->slots, sizeof(net->slots));
+}
+
+static void state_restore_slots(struct net_bus *net,
+      const struct net_slot *saved_slots)
+{
+   unsigned i;
+   for (i = 0; i < net->num_consoles; i++)
+   {
+      bool cur_attached = net->slots[i].attached;
+      net->slots[i]          = saved_slots[i];
+      net->slots[i].attached = cur_attached;
+      net->slots[i].sent_count = 0;
+   }
+   net->wire_count = 0;
+}
+
+static void test_sio_state_mid_exchange_roundtrip(void)
+{
+   static struct net_bus net;
+   static struct net_bus ref_trace;
+   static struct net_slot saved_slots[NET_MAX_CONSOLES];
+   static u8 st0[GBA_STATE_MEM_SIZE];
+   static u8 st1[GBA_STATE_MEM_SIZE];
+   static u8 st_mid[GBA_STATE_MEM_SIZE];
+   struct net_event ev[8];
+   u16 ref_multi[2][4];
+   unsigned i;
+   u32 docsize;
+   const u8 *zpad;
+   uint64_t f2_end = 2ULL * LINK_GBA_FRAME_SPAN;
+
+   net_reset_bus(&net, 2, true);
+   net_open_all(&net);
+
+   /* Frame 1: enter 2P Multi 115200 bps */
+   memset(ev, 0, sizeof(ev));
+   ev[0].console = 0; ev[0].tick = 100; ev[0].kind = 1; ev[0].val = 0x0000u;
+   ev[1].console = 0; ev[1].tick = 100; ev[1].kind = 0; ev[1].val = 0x6003u;
+   ev[2].console = 1; ev[2].tick = 100; ev[2].kind = 1; ev[2].val = 0x0000u;
+   ev[3].console = 1; ev[3].tick = 100; ev[3].kind = 0; ev[3].val = 0x6003u;
+   net_run_frame(&net, ev, 4, NET_ORDER_LOWEST);
+
+   /* Frame 2: start transfer near frame_end with a small overshoot so
+    * transfer_active == true AND queued/held messages exist at frame edge. */
+   net_begin_frame(&net, NET_ORDER_LOWEST);
+   {
+      uint64_t targets[2];
+      targets[0] = f2_end - 200ULL;
+      targets[1] = f2_end - 200ULL;
+      net_run_slice(&net, targets, NULL, 0, NET_ORDER_LOWEST);
+
+      /* Console 0 overshoots 220 cycles past frame_end (to f2_end + 20)
+       * while writing SIOMLT_SEND and starting Multi transfer. */
+      net_con_enter(&net, 0);
+      link_sio_ctx_update(&net.cons[0].sio, 220);
+      write_ioreg(REG_SIOMLT_SEND, 0xAAAAu);
+      link_sio_ctx_write_siocnt(&net.cons[0].sio, 0x6083u);
+      link_sio_ctx_update(&net.cons[0].sio, 0);
+      net_con_leave(&net, 0);
+
+      net_con_enter(&net, 1);
+      write_ioreg(REG_SIOMLT_SEND, 0xBBBBu);
+      net_con_leave(&net, 1);
+   }
+   net_end_frame(&net, NET_ORDER_LOWEST);
+
+   check("Mid-exchange save edge: transfer_active, SC=0, and held messages exist",
+         net.cons[0].sio.transfer_active &&
+         (net_read_io(&net, 0, REG_RCNT) & 0x0001u) == 0u &&
+         net.cons[0].sio.bus.held_count == 2u);
+
+   /* Also verify bus.queue[] non-empty round-trip directly */
+   {
+      static struct link_sio_ctx backup;
+      backup = net.cons[0].sio;
+      net.cons[0].sio.bus.queue_count = 1u;
+      net.cons[0].sio.bus.queue[0].tick = f2_end + 500ULL;
+      net.cons[0].sio.bus.queue[0].from = 1u;
+      net.cons[0].sio.bus.queue[0].len  = 12u;
+      memset(net.cons[0].sio.bus.queue[0].msg, 0x5Au, 12u);
+      state_save_console(&net, 0, st_mid);
+      net.cons[0].sio.bus.queue_count = 0u;
+      memset(net.cons[0].sio.bus.queue, 0, sizeof(net.cons[0].sio.bus.queue));
+      check("Queue round-trip loads cleanly",
+            state_load_console(&net, 0, st_mid) &&
+            net.cons[0].sio.bus.queue_count == 1u &&
+            net.cons[0].sio.bus.queue[0].tick == f2_end + 500ULL &&
+            net.cons[0].sio.bus.queue[0].from == 1u &&
+            net.cons[0].sio.bus.queue[0].len == 12u &&
+            net.cons[0].sio.bus.queue[0].msg[0] == 0x5Au);
+      net.cons[0].sio = backup;
+   }
+
+   /* Save both consoles' full 416 KiB savestate buffers */
+   state_save_console(&net, 0, st0);
+   state_save_console(&net, 1, st1);
+   state_snapshot_slots(&net, saved_slots);
+
+   docsize = bson_read_u32(st0);
+   zpad    = bson_find_key(st0, "zpadding");
+   check("Savestate docsize == GBA_STATE_MEM_SIZE",
+         docsize == GBA_STATE_MEM_SIZE);
+   check("Savestate zpadding > 0 and link-sio present",
+         bson_contains_key(st0, "zpadding", BSON_TYPE_BIN) &&
+         zpad != NULL && bson_read_u32(zpad) > 0 &&
+         bson_contains_key(st0, "link-sio", BSON_TYPE_BIN));
+
+   /* Advance 3 frames (starting a second transfer in Frame 4) */
+   net.wire_count = 0;
+   net.slots[0].sent_count = 0;
+   net.slots[1].sent_count = 0;
+   net_run_frame(&net, NULL, 0, NET_ORDER_LOWEST);
+   memset(ev, 0, sizeof(ev));
+   ev[0].console = 0; ev[0].tick = 3ULL * LINK_GBA_FRAME_SPAN + 1000ULL;
+   ev[0].kind = 2; ev[0].reg_idx = REG_SIOMLT_SEND; ev[0].val = 0x1357u;
+   ev[1].console = 1; ev[1].tick = 3ULL * LINK_GBA_FRAME_SPAN + 1000ULL;
+   ev[1].kind = 2; ev[1].reg_idx = REG_SIOMLT_SEND; ev[1].val = 0x2468u;
+   ev[2].console = 0; ev[2].tick = 3ULL * LINK_GBA_FRAME_SPAN + 1000ULL;
+   ev[2].kind = 0; ev[2].val = 0x6083u;
+   net_run_frame(&net, ev, 3, NET_ORDER_LOWEST);
+   net_run_frame(&net, NULL, 0, NET_ORDER_LOWEST);
+
+   for (i = 0; i < 4; i++)
+   {
+      ref_multi[0][i] = net_read_io(&net, 0, REG_SIOMULTI0 + i);
+      ref_multi[1][i] = net_read_io(&net, 1, REG_SIOMULTI0 + i);
+   }
+   ref_trace = net;
+   check("Original 3-frame run completed second transfer",
+         ref_multi[0][0] == 0x1357u && ref_multi[0][1] == 0x2468u &&
+         ref_multi[1][0] == 0x1357u && ref_multi[1][1] == 0x2468u &&
+         net.breaches == 0);
+
+   /* Restore both states via gba_load_state() and re-run 3 frames */
+   state_restore_slots(&net, saved_slots);
+   check("Load saved state console 0 and 1 succeeds",
+         state_load_console(&net, 0, st0) &&
+         state_load_console(&net, 1, st1));
+
+   net_run_frame(&net, NULL, 0, NET_ORDER_LOWEST);
+   memset(ev, 0, sizeof(ev));
+   ev[0].console = 0; ev[0].tick = 3ULL * LINK_GBA_FRAME_SPAN + 1000ULL;
+   ev[0].kind = 2; ev[0].reg_idx = REG_SIOMLT_SEND; ev[0].val = 0x1357u;
+   ev[1].console = 1; ev[1].tick = 3ULL * LINK_GBA_FRAME_SPAN + 1000ULL;
+   ev[1].kind = 2; ev[1].reg_idx = REG_SIOMLT_SEND; ev[1].val = 0x2468u;
+   ev[2].console = 0; ev[2].tick = 3ULL * LINK_GBA_FRAME_SPAN + 1000ULL;
+   ev[2].kind = 0; ev[2].val = 0x6083u;
+   net_run_frame(&net, ev, 3, NET_ORDER_LOWEST);
+   net_run_frame(&net, NULL, 0, NET_ORDER_LOWEST);
+
+   {
+      bool regs_match = true;
+      for (i = 0; i < 4; i++)
+      {
+         if (net_read_io(&net, 0, REG_SIOMULTI0 + i) != ref_multi[0][i] ||
+             net_read_io(&net, 1, REG_SIOMULTI0 + i) != ref_multi[1][i])
+            regs_match = false;
+      }
+      check("Re-run 3 frames matches REG_SIOMULTI0..3 identically", regs_match);
+      check("Re-run 3 frames matches wire trace identically",
+            wire_logs_equal(&net, &ref_trace) != 0);
+      check("Mid-exchange roundtrip zero breaches", net.breaches == 0);
+   }
+
+   net_close_all(&net);
+}
+
+static void test_sio_state_release_recovery(void)
+{
+   static struct net_bus net;
+   static struct net_slot saved_slots[NET_MAX_CONSOLES];
+   static u8 st0[GBA_STATE_MEM_SIZE];
+   static u8 st1[GBA_STATE_MEM_SIZE];
+   struct net_event ev[8];
+
+   net_reset_bus(&net, 2, true);
+   net_open_all(&net);
+
+   /* Frame 1: link up in Multi mode */
+   memset(ev, 0, sizeof(ev));
+   ev[0].console = 0; ev[0].tick = 100; ev[0].kind = 1; ev[0].val = 0x0000u;
+   ev[1].console = 0; ev[1].tick = 100; ev[1].kind = 0; ev[1].val = 0x6003u;
+   ev[2].console = 1; ev[2].tick = 100; ev[2].kind = 1; ev[2].val = 0x0000u;
+   ev[3].console = 1; ev[3].tick = 100; ev[3].kind = 0; ev[3].val = 0x6003u;
+   net_run_frame(&net, ev, 4, NET_ORDER_LOWEST);
+
+   state_save_console(&net, 0, st0);
+   state_save_console(&net, 1, st1);
+   state_snapshot_slots(&net, saved_slots);
+
+   /* Trigger WAKE_DETACHED on Frame 2 */
+   net.slots[0].detached = true;
+   net.slots[1].detached = true;
+   net_run_frame(&net, NULL, 0, NET_ORDER_LOWEST);
+   check("Release clears link topology before state load",
+         net.cons[0].sio.known_peers == 0 &&
+         net.cons[0].sio.known_self_id == -1 &&
+         (net_read_io(&net, 0, REG_SIOCNT) & 0x0004u) != 0);
+
+   /* Restore saved linked state and verify linking resumes cleanly */
+   state_restore_slots(&net, saved_slots);
+   check("Load saved state after WAKE_DETACHED succeeds",
+         state_load_console(&net, 0, st0) &&
+         state_load_console(&net, 1, st1) &&
+         net.cons[0].sio.known_peers == 2u &&
+         net.cons[0].sio.known_self_id == 0);
+
+   memset(ev, 0, sizeof(ev));
+   ev[0].console = 0; ev[0].tick = LINK_GBA_FRAME_SPAN + 1000ULL;
+   ev[0].kind = 2; ev[0].reg_idx = REG_SIOMLT_SEND; ev[0].val = 0x1234u;
+   ev[1].console = 1; ev[1].tick = LINK_GBA_FRAME_SPAN + 1000ULL;
+   ev[1].kind = 2; ev[1].reg_idx = REG_SIOMLT_SEND; ev[1].val = 0x5678u;
+   ev[2].console = 0; ev[2].tick = LINK_GBA_FRAME_SPAN + 1000ULL;
+   ev[2].kind = 0; ev[2].val = 0x6083u;
+   net_run_frame(&net, ev, 3, NET_ORDER_LOWEST);
+
+   check("Linking resumes cleanly after WAKE_DETACHED + load",
+         net_read_io(&net, 0, REG_SIOMULTI0) == 0x1234u &&
+         net_read_io(&net, 0, REG_SIOMULTI1) == 0x5678u &&
+         net_read_io(&net, 1, REG_SIOMULTI0) == 0x1234u &&
+         net_read_io(&net, 1, REG_SIOMULTI1) == 0x5678u);
+   check("Release recovery zero breaches", net.breaches == 0);
+
+   net_close_all(&net);
+}
+
+static void test_sio_state_legacy_no_link_key(void)
+{
+   static struct net_bus net;
+   static u8 legacy_buf[GBA_STATE_MEM_SIZE];
+   struct net_event ev[8];
+   retro_link_port_t *saved_handle;
+   uint64_t f2_start = LINK_GBA_FRAME_SPAN;
+   uint64_t targets[2];
+   bool loaded;
+   bool attached_after;
+
+   /* Save a legacy state with no "link-sio" key (link_sio unattached) */
+   link_sio_init();
+   gba_save_state(legacy_buf);
+   check("Legacy state has no link-sio key",
+         bson_find_key(legacy_buf, "link-sio") == NULL);
+
+   /* Attach link_sio and advance into mid-transfer */
+   net_reset_bus(&net, 2, true);
+   net_open_all(&net);
+   memset(ev, 0, sizeof(ev));
+   ev[0].console = 0; ev[0].tick = 100; ev[0].kind = 1; ev[0].val = 0x0000u;
+   ev[1].console = 0; ev[1].tick = 100; ev[1].kind = 0; ev[1].val = 0x6003u;
+   ev[2].console = 1; ev[2].tick = 100; ev[2].kind = 1; ev[2].val = 0x0000u;
+   ev[3].console = 1; ev[3].tick = 100; ev[3].kind = 0; ev[3].val = 0x6003u;
+   net_run_frame(&net, ev, 4, NET_ORDER_LOWEST);
+
+   net_begin_frame(&net, NET_ORDER_LOWEST);
+   memset(ev, 0, sizeof(ev));
+   ev[0].console = 0; ev[0].tick = f2_start + 500ULL;
+   ev[0].kind = 2; ev[0].reg_idx = REG_SIOMLT_SEND; ev[0].val = 0x1111u;
+   ev[1].console = 0; ev[1].tick = f2_start + 500ULL;
+   ev[1].kind = 0; ev[1].val = 0x6083u;
+   targets[0] = f2_start + 2000ULL;
+   targets[1] = f2_start + 2000ULL;
+   net_run_slice(&net, targets, ev, 2, NET_ORDER_LOWEST);
+
+   /* Populate a queued message as well to confirm queue_count resets to 0 */
+   net.cons[0].sio.bus.queue_count = 1u;
+   net.cons[0].sio.bus.queue[0].tick = f2_start + 3000ULL;
+   saved_handle = net.cons[0].sio.bus.handle;
+
+   check("Console 0 mid-transfer before legacy load",
+         net.cons[0].sio.transfer_active &&
+         net.cons[0].sio.bus.queue_count == 1u &&
+         net.cons[0].sio.bus.frame_edge_known);
+
+   g_net = &net;
+   net_con_enter(&net, 0);
+   link_sio_set_active_ctx(&net.cons[0].sio);
+   loaded = gba_load_state(legacy_buf);
+   attached_after = link_sio_is_attached();
+   link_sio_set_active_ctx(NULL);
+   net_con_leave(&net, 0);
+
+   check("Legacy state loads cleanly", loaded);
+   check("Legacy load keeps link_sio_is_attached() true and handle intact",
+         attached_after && net.slots[0].attached &&
+         net.cons[0].sio.bus.handle == saved_handle);
+   check("Legacy load resets transfer_active, queue_count, frame_edge_known",
+         !net.cons[0].sio.transfer_active &&
+         net.cons[0].sio.bus.queue_count == 0u &&
+         !net.cons[0].sio.bus.frame_edge_known);
+   check("Legacy load zero breaches", net.breaches == 0);
+
+   net_close_all(&net);
+}
+
+static void test_sio_state_crafted_rejected(void)
+{
+   static struct net_bus net;
+   static u8 base_buf[GBA_STATE_MEM_SIZE];
+   static u8 bad_buf[GBA_STATE_MEM_SIZE];
+   const u8 *bin_field;
+   size_t off;
+   uint64_t saved_now;
+   uint16_t saved_multi0;
+   bool saved_transfer;
+
+   net_reset_bus(&net, 2, true);
+   net_open_all(&net);
+
+   net.cons[0].sio.bus.now            = 12345ULL;
+   net.cons[0].sio.bus.queue_count    = 1u;
+   net.cons[0].sio.bus.queue[0].tick  = 13000ULL;
+   net.cons[0].sio.bus.queue[0].from  = 1u;
+   net.cons[0].sio.bus.queue[0].len   = 12u;
+   net.cons[0].sio.transfer_active    = true;
+   net.cons[0].sio.multi_data[0]      = 0xCAFEu;
+   state_save_console(&net, 0, base_buf);
+
+   /* Mutate live state to a distinct sentinel so we verify no mutation occurs */
+   net.cons[0].sio.bus.now         = 99999ULL;
+   net.cons[0].sio.multi_data[0]   = 0xBEEFu;
+   net.cons[0].sio.transfer_active = false;
+   saved_now      = net.cons[0].sio.bus.now;
+   saved_multi0   = net.cons[0].sio.multi_data[0];
+   saved_transfer = net.cons[0].sio.transfer_active;
+
+   bin_field = bson_find_key(base_buf, "link-sio");
+   check("Base savestate contains link-sio", bin_field != NULL);
+   if (!bin_field)
+   {
+      net_close_all(&net);
+      return;
+   }
+   off = (size_t)(bin_field - base_buf);
+
+   /* 1. Corrupt version byte (payload[0]) */
+   memcpy(bad_buf, base_buf, sizeof(bad_buf));
+   bad_buf[off + 5] = 99u;
+   check("Crafted version=99 rejected without mutating live state",
+         !state_load_console(&net, 0, bad_buf) &&
+         net.cons[0].sio.bus.now == saved_now &&
+         net.cons[0].sio.multi_data[0] == saved_multi0 &&
+         net.cons[0].sio.transfer_active == saved_transfer);
+
+   /* 2. queue_count = 999 (payload offset 42..43, LE u16) */
+   memcpy(bad_buf, base_buf, sizeof(bad_buf));
+   bad_buf[off + 5 + 42] = (u8)(999u & 0xFFu);
+   bad_buf[off + 5 + 43] = (u8)((999u >> 8) & 0xFFu);
+   check("Crafted queue_count=999 rejected without mutating live state",
+         !state_load_console(&net, 0, bad_buf) &&
+         net.cons[0].sio.bus.now == saved_now &&
+         net.cons[0].sio.multi_data[0] == saved_multi0);
+
+   /* 3. Truncate binary length */
+   memcpy(bad_buf, base_buf, sizeof(bad_buf));
+   {
+      u32 orig_len = bson_read_u32(&bad_buf[off]);
+      u8 *lp = &bad_buf[off];
+      bson_write_u32(lp, orig_len - 4u);
+   }
+   check("Crafted truncated binary length rejected without mutating live state",
+         !state_load_console(&net, 0, bad_buf) &&
+         net.cons[0].sio.bus.now == saved_now &&
+         net.cons[0].sio.multi_data[0] == saved_multi0);
+
+   /* 4. Wrong BSON type (change 0x05 before "link-sio\0" to BSON_TYPE_INT32) */
+   memcpy(bad_buf, base_buf, sizeof(bad_buf));
+   bad_buf[off - 9 - 1] = BSON_TYPE_INT32;
+   check("Crafted wrong BSON type rejected without mutating live state",
+         !state_load_console(&net, 0, bad_buf) &&
+         net.cons[0].sio.bus.now == saved_now);
+
+   /* 5. held_count = 999 (payload offset 44..45, LE u16) */
+   memcpy(bad_buf, base_buf, sizeof(bad_buf));
+   bad_buf[off + 5 + 44] = (u8)(999u & 0xFFu);
+   bad_buf[off + 5 + 45] = (u8)((999u >> 8) & 0xFFu);
+   check("Crafted held_count=999 rejected without mutating live state",
+         !state_load_console(&net, 0, bad_buf) &&
+         net.cons[0].sio.bus.now == saved_now);
+
+   /* 6. Queue entry len > LINK_BUS_MAX_MSG (header=172, entry offset 12..13) */
+   memcpy(bad_buf, base_buf, sizeof(bad_buf));
+   bad_buf[off + 5 + 172 + 12] = 99u;
+   bad_buf[off + 5 + 172 + 13] = 0u;
+   check("Crafted entry len > LINK_BUS_MAX_MSG rejected",
+         !state_load_console(&net, 0, bad_buf) &&
+         net.cons[0].sio.bus.now == saved_now);
+
+   /* 7. Oversized BSON binary length past doclen */
+   memcpy(bad_buf, base_buf, sizeof(bad_buf));
+   {
+      u8 *lp = &bad_buf[off];
+      bson_write_u32(lp, 0x7FFFFFFFu);
+   }
+   check("Crafted oversized BSON binary length rejected",
+         !state_load_console(&net, 0, bad_buf) &&
+         net.cons[0].sio.bus.now == saved_now);
+
+   /* 8. Crafted self_id >= peers rejected */
+   memcpy(bad_buf, base_buf, sizeof(bad_buf));
+   bad_buf[off + 5 + 33] = 2u; /* bus_self_id = 2 */
+   bad_buf[off + 5 + 37] = 1u; /* bus_peers = 1 */
+   check("Crafted bus_self_id >= bus_peers rejected",
+         !state_load_console(&net, 0, bad_buf) &&
+         net.cons[0].sio.bus.now == saved_now);
+
+   memcpy(bad_buf, base_buf, sizeof(bad_buf));
+   bad_buf[off + 5 + 130] = 2u; /* known_self_id = 2 */
+   bad_buf[off + 5 + 134] = 1u; /* known_peers = 1 */
+   check("Crafted known_self_id >= known_peers rejected",
+         !state_load_console(&net, 0, bad_buf) &&
+         net.cons[0].sio.bus.now == saved_now);
+
+   /* 8b. Crafted sync_grain == 0 or > LINK_GBA_FRAME_SPAN rejected (offset 46..53) */
+   memcpy(bad_buf, base_buf, sizeof(bad_buf));
+   memset(&bad_buf[off + 5 + 46], 0, 8u);
+   check("Crafted sync_grain=0 rejected",
+         !state_load_console(&net, 0, bad_buf) &&
+         net.cons[0].sio.bus.now == saved_now);
+
+   memcpy(bad_buf, base_buf, sizeof(bad_buf));
+   {
+      uint8_t *wp = &bad_buf[off + 5 + 46];
+      link_put64(&wp, LINK_GBA_FRAME_SPAN + 1ULL);
+   }
+   check("Crafted sync_grain > LINK_GBA_FRAME_SPAN rejected",
+         !state_load_console(&net, 0, bad_buf) &&
+         net.cons[0].sio.bus.now == saved_now);
+
+   /* 8c. Truncated INT32 element at end of BSON doc rejected by bson_lookup_key */
+   {
+      u8 trunc_doc[11] = {
+         11u, 0u, 0u, 0u,          /* doclen = 11 */
+         BSON_TYPE_INT32,          /* type = INT32 */
+         'x', 0u,            /* key = "x" (2 bytes) */
+         0x11u, 0x22u, 0x33u,      /* only 3 bytes of value + NUL -> truncated */
+         0u
+      };
+      u32 v = 0xDEADBEEFu;
+      check("bson_contains_key rejects truncated matched INT32 element",
+            !bson_contains_key(trunc_doc, "x", BSON_TYPE_INT32));
+      check("bson_read_int32 rejects truncated matched INT32 element",
+            !bson_read_int32(trunc_doc, "x", &v) && v == 0xDEADBEEFu);
+   }
+
+   /* 9. Crafted audio-acc (>= 1.0f) and ring-buf (non-multiple of 4) rejected */
+   {
+      const u8 *snd = bson_find_key(base_buf, "sound");
+      const u8 *acc = snd ? bson_find_key(snd, "audio-acc") : NULL;
+      if (acc)
+      {
+         size_t aoff = (size_t)(acc - base_buf);
+         u8 *lp;
+         memcpy(bad_buf, base_buf, sizeof(bad_buf));
+         lp = &bad_buf[aoff];
+         bson_write_u32(lp, 0x3FC00000u); /* 1.5f >= 1.0f */
+         check("Crafted audio-acc >= 1.0 rejected",
+               !state_load_console(&net, 0, bad_buf));
+      }
+      {
+         const u8 *rb = snd ? bson_find_key(snd, "ring-buf") : NULL;
+         if (rb)
+         {
+            size_t roff = (size_t)(rb - base_buf);
+            u8 *lp;
+            memcpy(bad_buf, base_buf, sizeof(bad_buf));
+            lp = &bad_buf[roff];
+            bson_write_u32(lp, 3u); /* not multiple of 4 */
+            check("Crafted ring-buf misaligned length rejected",
+                  !state_load_console(&net, 0, bad_buf));
+         }
+      }
+   }
+
+   net_close_all(&net);
+}
+
+static void test_sio_state_non_cable_preserves_ioregs(void)
+{
+   static u8 st_buf[GBA_STATE_MEM_SIZE];
+   int prev_serial_mode = serial_mode;
+   bool loaded;
+
+   serial_mode = SERIAL_MODE_SERIAL_POKE;
+   link_sio_init();
+   write_ioreg(REG_RCNT, 0x0000u);
+   write_ioreg(REG_SIOCNT, 0x5087u);
+   gba_save_state(st_buf);
+   check("Non-cable savestate omits link-sio key",
+         bson_find_key(st_buf, "link-sio") == NULL);
+
+   write_ioreg(REG_RCNT, 0x8000u);
+   write_ioreg(REG_SIOCNT, 0x0000u);
+   loaded = gba_load_state(st_buf);
+   check("Non-cable savestate load preserves REG_RCNT and REG_SIOCNT",
+         loaded &&
+         read_ioreg(REG_RCNT) == 0x0000u &&
+         read_ioreg(REG_SIOCNT) == 0x5087u);
+
+   serial_mode = prev_serial_mode;
+}
+
+static void test_sio_state(void)
+{
+   state_boot_rom();
+   test_sio_state_mid_exchange_roundtrip();
+   test_sio_state_release_recovery();
+   test_sio_state_legacy_no_link_key();
+   test_sio_state_non_cable_preserves_ioregs();
+   test_sio_state_crafted_rejected();
+   state_shutdown_rom();
+}
+
 int main(int argc, char **argv)
 {
    const char *mode = argc > 1 ? argv[1] : "bus";
@@ -2812,6 +3378,8 @@ int main(int argc, char **argv)
       test_sio_gpio_lines();
    else if (!strcmp(mode, "sio_topo"))
       test_sio_hotplug_renumber_and_release();
+   else if (!strcmp(mode, "sio_state"))
+      test_sio_state();
    else
       return 2;
 

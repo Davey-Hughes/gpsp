@@ -18,6 +18,7 @@
  */
 
 #include "common.h"
+#include "link_sio.h"
 
 const u8 *state_mem_read_ptr;
 u8 *state_mem_write_ptr;
@@ -231,14 +232,16 @@ bool gba_load_state(const void* src)
       !input_check_savestate(srcptr) ||
       !main_check_savestate(srcptr) ||
       !memory_check_savestate(srcptr) ||
-      !sound_check_savestate(srcptr))
+      !sound_check_savestate(srcptr) ||
+      !link_sio_check_savestate(srcptr))
      return false;
 
   if (!(cpu_read_savestate(srcptr) &&
       input_read_savestate(srcptr) &&
       main_read_savestate(srcptr) &&
       memory_read_savestate(srcptr) &&
-      sound_read_savestate(srcptr)))
+      sound_read_savestate(srcptr) &&
+      link_sio_read_savestate(srcptr)))
   {
      // TODO: this should not happen if the validation above is accurate.
      return false;
@@ -288,16 +291,28 @@ void gba_save_state(void* dst)
     wrptr += sound_write_savestate(wrptr, avail);
   }
 
+  {
+    unsigned used = (unsigned)(wrptr - stptr);
+    unsigned zpad_overhead = 1 + 9 + 4 + 1 + 1;
+    if (GBA_STATE_MEM_SIZE > used + zpad_overhead)
+      wrptr += link_sio_write_savestate(wrptr,
+            GBA_STATE_MEM_SIZE - used - zpad_overhead);
+  }
+
   // The padding space is pushed into a padding field for easy parsing
   {
-    unsigned padsize = GBA_STATE_MEM_SIZE - (wrptr - stptr);
-    padsize -= 1 + 9 + 4 + 1 + 1;
-    *wrptr++ = 0x05;    // Byte array
-    bson_write_cstring(wrptr, "zpadding");
-    bson_write_u32(wrptr, padsize);
-    *wrptr++ = 0;
-    memset(wrptr, 0, padsize);
-    wrptr += padsize;
+    unsigned used = (unsigned)(wrptr - stptr);
+    unsigned zpad_overhead = 1 + 9 + 4 + 1 + 1;
+    if (GBA_STATE_MEM_SIZE >= used + zpad_overhead)
+    {
+      unsigned padsize = GBA_STATE_MEM_SIZE - used - zpad_overhead;
+      *wrptr++ = 0x05;    // Byte array
+      bson_write_cstring(wrptr, "zpadding");
+      bson_write_u32(wrptr, padsize);
+      *wrptr++ = 0;
+      memset(wrptr, 0, padsize);
+      wrptr += padsize;
+    }
   }
 
   *wrptr++ = 0;
