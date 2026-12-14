@@ -1,5 +1,5 @@
 /* Link bus & GBA serial regression harness.
- * Usage: link_test <bus|serial_fix|sio_multi|sio_normal|sio_gpio|sio_topo|sio_state|core_lifecycle> */
+ * Usage: link_test <bus|bus_shared|serial_fix|sio_multi|sio_normal|sio_gpio|sio_topo|sio_state|core_lifecycle> */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -43,7 +43,7 @@ struct mock_inbox_rec
    uint64_t tick;
    unsigned from;
    size_t len;
-   uint8_t data[64];
+   uint8_t data[256];
 };
 
 struct mock_link_env
@@ -61,6 +61,8 @@ struct mock_link_env
    unsigned env_port_num;
    char env_protocol_id[32];
    uint64_t env_clock_rate;
+   unsigned env_max_ports;
+   unsigned env_flags;
 
    unsigned attach_calls;
    unsigned detach_calls;
@@ -500,6 +502,8 @@ static bool RETRO_CALLCONV mock_env_cb(unsigned cmd, void *data)
          snprintf(g_mock.env_protocol_id, sizeof(g_mock.env_protocol_id),
                "%s", iface->ports[0]->protocol_id ? iface->ports[0]->protocol_id : "");
          g_mock.env_clock_rate      = iface->ports[0]->clock_rate;
+         g_mock.env_max_ports       = iface->ports[0]->max_ports;
+         g_mock.env_flags           = iface->ports[0]->flags;
       }
       iface->interface_version = RETRO_LINK_INTERFACE_VERSION;
       iface->attach            = mock_attach;
@@ -647,7 +651,7 @@ static void test_bus_landing_order_and_strict_grant(void)
    struct retro_link_port_info info;
    const uint8_t m500[4] = { 0x50, 0x05, 0, 1 };
    const uint8_t m400[4] = { 0x40, 0x04, 0, 2 };
-   const uint8_t m450_big[20] = { 0xFF };
+   const uint8_t m450_big[LINK_BUS_MAX_MSG + 4] = { 0xFF };
    const uint8_t m460a[4] = { 0xA1, 0, 0, 0 };
    const uint8_t m460b[4] = { 0xB2, 0, 0, 0 };
 
@@ -914,6 +918,217 @@ static void test_bus_topology_and_detach(void)
       mock_end_frame();
       link_bus_close(&st);
    }
+}
+
+static void test_bus_shared_medium_108b_and_oversized(void)
+{
+   static struct link_bus_state st;
+   static struct test_cb_log log;
+   struct retro_link_port_info info;
+   uint8_t tx16[16];
+   uint8_t tx40[40];
+   uint8_t tx108[108];
+   uint8_t rx16[16];
+   uint8_t rx40[40];
+   uint8_t rx108[108];
+   uint8_t rx_big[200];
+   uint8_t rx40_after[40];
+   size_t i;
+
+   for (i = 0; i < sizeof(tx16); i++)
+      tx16[i] = (uint8_t)(0x10u + i);
+   for (i = 0; i < sizeof(tx40); i++)
+      tx40[i] = (uint8_t)(0x40u + i);
+   for (i = 0; i < sizeof(tx108); i++)
+      tx108[i] = (uint8_t)(0x80u + i);
+   for (i = 0; i < sizeof(rx16); i++)
+      rx16[i] = (uint8_t)(0xA0u + i);
+   for (i = 0; i < sizeof(rx40); i++)
+      rx40[i] = (uint8_t)(0xB0u + i);
+   for (i = 0; i < sizeof(rx108); i++)
+      rx108[i] = (uint8_t)(0xC0u + i);
+   for (i = 0; i < sizeof(rx_big); i++)
+      rx_big[i] = (uint8_t)(0xD0u + i);
+   for (i = 0; i < sizeof(rx40_after); i++)
+      rx40_after[i] = (uint8_t)(0xE0u + i);
+
+   mock_reset(true);
+   g_mock.self_id      = 0;
+   g_mock.peers        = 5;
+   g_mock.pending_wake = RETRO_LINK_WAKE_TOPOLOGY;
+   memset(&log, 0, sizeof(log));
+   memset(&info, 0, sizeof(info));
+   info.port        = 0;
+   info.protocol_id = "gba-rfu";
+   info.desc        = "GBA Wireless Adapter";
+   info.clock_rate  = LINK_GBA_CLOCK;
+   info.max_ports   = 32;
+   info.flags       = RETRO_LINK_PORT_SHARED_MEDIUM;
+
+   link_bus_init(&st);
+   check("shared-medium open succeeds", link_bus_open(&st, mock_env_cb, &info));
+   check("env 109 forwarded gba-rfu max_ports=32 SHARED_MEDIUM",
+         g_mock.env_port_list_valid &&
+         g_mock.env_port_num == 0 &&
+         strcmp(g_mock.env_protocol_id, "gba-rfu") == 0 &&
+         g_mock.env_clock_rate == LINK_GBA_CLOCK &&
+         g_mock.env_max_ports == 32u &&
+         g_mock.env_flags == RETRO_LINK_PORT_SHARED_MEDIUM);
+
+   mock_begin_frame();
+   link_bus_frame_start(&st, 256, test_topo_cb, &log);
+   check("shared-medium topology reports 5 peers",
+         log.topo_count == 1 && st.self_id == 0 && st.peers == 5);
+
+   link_bus_send(&st, 256, RETRO_LINK_BROADCAST, tx16, sizeof(tx16));
+   link_bus_send(&st, 256, RETRO_LINK_BROADCAST, tx40, sizeof(tx40));
+   link_bus_send(&st, 256, RETRO_LINK_BROADCAST, tx108, sizeof(tx108));
+   check("sent 16B, 40B, 108B broadcast frames",
+         g_mock.sent_count == 3 &&
+         g_mock.sent[0].to == RETRO_LINK_BROADCAST &&
+         g_mock.sent[0].len == sizeof(tx16) &&
+         memcmp(g_mock.sent[0].data, tx16, sizeof(tx16)) == 0 &&
+         g_mock.sent[1].to == RETRO_LINK_BROADCAST &&
+         g_mock.sent[1].len == sizeof(tx40) &&
+         memcmp(g_mock.sent[1].data, tx40, sizeof(tx40)) == 0 &&
+         g_mock.sent[2].to == RETRO_LINK_BROADCAST &&
+         g_mock.sent[2].len == sizeof(tx108) &&
+         memcmp(g_mock.sent[2].data, tx108, sizeof(tx108)) == 0);
+
+   mock_enqueue_msg(100, 1, rx16, sizeof(rx16));
+   mock_enqueue_msg(200, 2, rx40, sizeof(rx40));
+   mock_enqueue_msg(300, 3, rx108, sizeof(rx108));
+
+   st.now = 256;
+   link_bus_advance_to(&st, st.now, 256, test_topo_cb, &log);
+   st.now = 400;
+   link_bus_advance_to(&st, st.now, 256, test_topo_cb, &log);
+   link_bus_apply_due(&st, test_msg_cb, &log);
+   check("received 16B, 40B, 108B broadcast frames intact",
+         log.applied_count == 3 &&
+         log.applied[0].len == sizeof(rx16) &&
+         memcmp(log.applied[0].data, rx16, sizeof(rx16)) == 0 &&
+         log.applied[1].len == sizeof(rx40) &&
+         memcmp(log.applied[1].data, rx40, sizeof(rx40)) == 0 &&
+         log.applied[2].len == sizeof(rx108) &&
+         memcmp(log.applied[2].data, rx108, sizeof(rx108)) == 0);
+
+   mock_enqueue_msg(500, 4, rx_big, sizeof(rx_big));
+   mock_enqueue_msg(600, 1, rx40_after, sizeof(rx40_after));
+
+   st.now = 656;
+   link_bus_advance_to(&st, st.now, 256, test_topo_cb, &log);
+   link_bus_apply_due(&st, test_msg_cb, &log);
+   check("200B oversized frame drained without stalling next 40B frame",
+         g_mock.inbox_count == 0 &&
+         log.applied_count == 4 &&
+         log.applied[3].tick == 600 &&
+         log.applied[3].from == 1 &&
+         log.applied[3].len == sizeof(rx40_after) &&
+         memcmp(log.applied[3].data, rx40_after, sizeof(rx40_after)) == 0);
+
+   st.now = LINK_GBA_FRAME_SPAN;
+   link_bus_frame_end(&st, 256, test_topo_cb, &log);
+   mock_end_frame();
+   check("zero env 109 breaches in shared-medium test", g_mock.breaches == 0);
+   link_bus_close(&st);
+}
+
+static void test_bus_compact_queue_roundtrip(void)
+{
+   static struct link_bus_state st1;
+   static struct link_bus_state st2;
+   uint8_t buf[512];
+   size_t packed;
+   size_t consumed = 0;
+   size_t i;
+   const uint16_t lens[3] = { 16u, 40u, 108u };
+   uint8_t bad[512];
+   uint8_t *wp;
+
+   link_bus_init(&st1);
+   link_bus_init(&st2);
+
+   st1.queue_count = 3;
+   for (i = 0; i < 3; i++)
+   {
+      size_t j;
+      st1.queue[i].tick = 1000ULL + (uint64_t)i * 250ULL;
+      st1.queue[i].from = (unsigned)(i + 1u);
+      st1.queue[i].len  = lens[i];
+      for (j = 0; j < lens[i]; j++)
+         st1.queue[i].msg[j] = (uint8_t)((i * 37u + j) & 0xFFu);
+   }
+
+   packed = link_bus_save_queues(&st1, buf, sizeof(buf));
+   check("compact queue pack succeeds and is < 256 bytes",
+         packed > 0 && packed < 256u);
+
+   check("compact queue dry-run validation succeeds",
+         link_bus_load_queues(NULL, buf, packed, &consumed) &&
+         consumed == packed);
+
+   consumed = 0;
+   check("compact queue unpack succeeds",
+         link_bus_load_queues(&st2, buf, packed, &consumed) &&
+         consumed == packed &&
+         st2.queue_count == 3 &&
+         st2.held_count == 0);
+
+   check("compact queue entries match identically",
+         st2.queue[0].tick == st1.queue[0].tick &&
+         st2.queue[0].from == st1.queue[0].from &&
+         st2.queue[0].len == 16u &&
+         memcmp(st2.queue[0].msg, st1.queue[0].msg, 16u) == 0 &&
+         st2.queue[1].tick == st1.queue[1].tick &&
+         st2.queue[1].from == st1.queue[1].from &&
+         st2.queue[1].len == 40u &&
+         memcmp(st2.queue[1].msg, st1.queue[1].msg, 40u) == 0 &&
+         st2.queue[2].tick == st1.queue[2].tick &&
+         st2.queue[2].from == st1.queue[2].from &&
+         st2.queue[2].len == 108u &&
+         memcmp(st2.queue[2].msg, st1.queue[2].msg, 108u) == 0);
+
+   /* Also verify held roundtrip and strict rejection of crafted/truncated inputs */
+   st1.held_count    = 1;
+   st1.held[0].stamp = 4242ULL;
+   st1.held[0].to    = 7u;
+   st1.held[0].len   = 12u;
+   for (i = 0; i < 12u; i++)
+      st1.held[0].msg[i] = (uint8_t)(0x5Au ^ i);
+
+   packed = link_bus_save_queues(&st1, buf, sizeof(buf));
+   check("compact pack with queued + held succeeds",
+         packed > 0 &&
+         link_bus_save_queues(&st1, buf, packed - 1u) == 0 &&
+         link_bus_load_queues(&st2, buf, packed, NULL) &&
+         st2.queue_count == 3 &&
+         st2.held_count == 1 &&
+         st2.held[0].stamp == 4242ULL &&
+         st2.held[0].to == 7u &&
+         st2.held[0].len == 12u &&
+         memcmp(st2.held[0].msg, st1.held[0].msg, 12u) == 0);
+
+   /* Truncated input must fail without mutating st2 */
+   check("truncated compact queue buffer rejected without mutating st2",
+         !link_bus_load_queues(&st2, buf, packed - 1u, NULL) &&
+         st2.queue_count == 3 && st2.held_count == 1);
+
+   /* Crafted qcount > LINK_BUS_MAX_QUEUED */
+   memcpy(bad, buf, packed);
+   wp = bad;
+   link_put16(&wp, LINK_BUS_MAX_QUEUED + 1u);
+   check("crafted qcount > MAX_QUEUED rejected",
+         !link_bus_load_queues(&st2, bad, packed, NULL) &&
+         st2.queue_count == 3 && st2.held_count == 1);
+
+   /* Crafted entry len > LINK_BUS_MAX_MSG (first entry len at offset 4 + 12) */
+   memcpy(bad, buf, packed);
+   wp = bad + 4 + 12;
+   link_put16(&wp, LINK_BUS_MAX_MSG + 1u);
+   check("crafted entry len > MAX_MSG rejected",
+         !link_bus_load_queues(&st2, bad, packed, NULL) &&
+         st2.queue_count == 3 && st2.held_count == 1);
 }
 
 static int g_wrap_siocnt_halt_active = 0;
@@ -4037,6 +4252,11 @@ int main(int argc, char **argv)
       test_bus_frame_span_and_overshoot();
       test_bus_landing_order_and_strict_grant();
       test_bus_topology_and_detach();
+   }
+   else if (!strcmp(mode, "bus_shared"))
+   {
+      test_bus_shared_medium_108b_and_oversized();
+      test_bus_compact_queue_roundtrip();
    }
    else if (!strcmp(mode, "serial_fix"))
    {

@@ -30,6 +30,7 @@
 #define LINK_SIO_STATE_KEY          "link-sio"
 #define LINK_SIO_STATE_VERSION      1u
 #define LINK_SIO_STATE_HEADER_SIZE  172u
+#define LINK_SIO_SAVE_MSG_BYTES     16u
 #define LINK_SIO_STATE_ENTRY_SIZE   30u
 
 static struct link_sio_ctx g_link_sio;
@@ -1315,9 +1316,9 @@ static bool link_sio_unpack_state(const uint8_t *data, unsigned len,
          (void)link_take64(&ep);
          (void)link_take32(&ep);
          elen = link_take16(&ep);
-         if (elen > LINK_BUS_MAX_MSG)
+         if (elen > LINK_SIO_SAVE_MSG_BYTES)
             return false;
-         ep += LINK_BUS_MAX_MSG;
+         ep += LINK_SIO_SAVE_MSG_BYTES;
       }
    }
 
@@ -1381,7 +1382,7 @@ static bool link_sio_unpack_state(const uint8_t *data, unsigned len,
       ctx->bus.queue[i].len  = link_take16(&rp);
       if (ctx->bus.queue[i].len > 0u)
          memcpy(ctx->bus.queue[i].msg, rp, ctx->bus.queue[i].len);
-      rp += LINK_BUS_MAX_MSG;
+      rp += LINK_SIO_SAVE_MSG_BYTES;
    }
 
    memset(ctx->bus.held, 0, sizeof(ctx->bus.held));
@@ -1392,7 +1393,7 @@ static bool link_sio_unpack_state(const uint8_t *data, unsigned len,
       ctx->bus.held[i].len   = link_take16(&rp);
       if (ctx->bus.held[i].len > 0u)
          memcpy(ctx->bus.held[i].msg, rp, ctx->bus.held[i].len);
-      rp += LINK_BUS_MAX_MSG;
+      rp += LINK_SIO_SAVE_MSG_BYTES;
    }
 
    return true;
@@ -1521,31 +1522,31 @@ unsigned link_sio_ctx_write_savestate(const struct link_sio_ctx *ctx,
    for (i = 0u; i < (unsigned)qcount; i++)
    {
       uint16_t elen = ctx->bus.queue[i].len;
-      if (elen > LINK_BUS_MAX_MSG)
-         elen = LINK_BUS_MAX_MSG;
+      if (elen > LINK_SIO_SAVE_MSG_BYTES)
+         elen = LINK_SIO_SAVE_MSG_BYTES;
       link_put64(&wp, ctx->bus.queue[i].tick);
       link_put32(&wp, (uint32_t)ctx->bus.queue[i].from);
       link_put16(&wp, elen);
       if (elen > 0u)
          memcpy(wp, ctx->bus.queue[i].msg, elen);
-      if (elen < LINK_BUS_MAX_MSG)
-         memset(wp + elen, 0, LINK_BUS_MAX_MSG - elen);
-      wp += LINK_BUS_MAX_MSG;
+      if (elen < LINK_SIO_SAVE_MSG_BYTES)
+         memset(wp + elen, 0, LINK_SIO_SAVE_MSG_BYTES - elen);
+      wp += LINK_SIO_SAVE_MSG_BYTES;
    }
 
    for (i = 0u; i < (unsigned)hcount; i++)
    {
       uint16_t elen = ctx->bus.held[i].len;
-      if (elen > LINK_BUS_MAX_MSG)
-         elen = LINK_BUS_MAX_MSG;
+      if (elen > LINK_SIO_SAVE_MSG_BYTES)
+         elen = LINK_SIO_SAVE_MSG_BYTES;
       link_put64(&wp, ctx->bus.held[i].stamp);
       link_put32(&wp, (uint32_t)ctx->bus.held[i].to);
       link_put16(&wp, elen);
       if (elen > 0u)
          memcpy(wp, ctx->bus.held[i].msg, elen);
-      if (elen < LINK_BUS_MAX_MSG)
-         memset(wp + elen, 0, LINK_BUS_MAX_MSG - elen);
-      wp += LINK_BUS_MAX_MSG;
+      if (elen < LINK_SIO_SAVE_MSG_BYTES)
+         memset(wp + elen, 0, LINK_SIO_SAVE_MSG_BYTES - elen);
+      wp += LINK_SIO_SAVE_MSG_BYTES;
    }
 
    return (unsigned)(wp - dst);

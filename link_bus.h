@@ -35,7 +35,7 @@ extern "C" {
 
 #define LINK_GBA_CLOCK       16777216ULL
 #define LINK_GBA_FRAME_SPAN  280896ULL
-#define LINK_BUS_MAX_MSG     16
+#define LINK_BUS_MAX_MSG     128
 #define LINK_BUS_MAX_QUEUED  64
 #define LINK_BUS_MAX_HELD    16
 
@@ -114,6 +114,10 @@ void link_bus_apply_due(struct link_bus_state *st, link_bus_msg_cb_t msg_cb,
 
 uint64_t link_bus_next_queue_tick(const struct link_bus_state *st);
 uint64_t link_bus_commit_tick(const struct link_bus_state *st, uint64_t grain);
+size_t link_bus_save_queues(const struct link_bus_state *st,
+      uint8_t *dst, size_t max_bytes);
+bool link_bus_load_queues(struct link_bus_state *st,
+      const uint8_t *src, size_t len, size_t *consumed);
 
 static INLINE void link_put8(uint8_t **p, uint8_t v)
 {

@@ -419,3 +419,151 @@ uint64_t link_bus_commit_tick(const struct link_bus_state *st, uint64_t grain)
    t = st->now + grain;
    return link_bus_clamp_stamp(st, t);
 }
+
+size_t link_bus_save_queues(const struct link_bus_state *st,
+      uint8_t *dst, size_t max_bytes)
+{
+   size_t needed = 4u;
+   size_t i;
+   uint8_t *wp;
+
+   if (!st || st->queue_count > LINK_BUS_MAX_QUEUED ||
+       st->held_count > LINK_BUS_MAX_HELD)
+      return 0u;
+
+   for (i = 0u; i < st->queue_count; i++)
+   {
+      if (st->queue[i].len > LINK_BUS_MAX_MSG)
+         return 0u;
+      needed += 14u + (size_t)st->queue[i].len;
+   }
+   for (i = 0u; i < st->held_count; i++)
+   {
+      if (st->held[i].len > LINK_BUS_MAX_MSG)
+         return 0u;
+      needed += 14u + (size_t)st->held[i].len;
+   }
+
+   if (!dst || needed > max_bytes)
+      return 0u;
+
+   wp = dst;
+   link_put16(&wp, (uint16_t)st->queue_count);
+   link_put16(&wp, (uint16_t)st->held_count);
+
+   for (i = 0u; i < st->queue_count; i++)
+   {
+      uint16_t elen = st->queue[i].len;
+      link_put64(&wp, st->queue[i].tick);
+      link_put32(&wp, (uint32_t)st->queue[i].from);
+      link_put16(&wp, elen);
+      if (elen > 0u)
+      {
+         memcpy(wp, st->queue[i].msg, elen);
+         wp += elen;
+      }
+   }
+
+   for (i = 0u; i < st->held_count; i++)
+   {
+      uint16_t elen = st->held[i].len;
+      link_put64(&wp, st->held[i].stamp);
+      link_put32(&wp, (uint32_t)st->held[i].to);
+      link_put16(&wp, elen);
+      if (elen > 0u)
+      {
+         memcpy(wp, st->held[i].msg, elen);
+         wp += elen;
+      }
+   }
+
+   return (size_t)(wp - dst);
+}
+
+bool link_bus_load_queues(struct link_bus_state *st,
+      const uint8_t *src, size_t len, size_t *consumed)
+{
+   const uint8_t *rp;
+   size_t rem;
+   uint16_t qcount;
+   uint16_t hcount;
+   size_t i;
+   size_t total;
+   size_t used;
+
+   if (consumed)
+      *consumed = 0u;
+
+   if (!src || len < 4u)
+      return false;
+
+   rp     = src;
+   rem    = len;
+   qcount = link_take16(&rp);
+   hcount = link_take16(&rp);
+   rem   -= 4u;
+
+   if (qcount > LINK_BUS_MAX_QUEUED || hcount > LINK_BUS_MAX_HELD)
+      return false;
+
+   total = (size_t)qcount + (size_t)hcount;
+   for (i = 0u; i < total; i++)
+   {
+      uint16_t elen;
+      if (rem < 14u)
+         return false;
+      (void)link_take64(&rp);
+      (void)link_take32(&rp);
+      elen = link_take16(&rp);
+      rem -= 14u;
+      if (elen > LINK_BUS_MAX_MSG || (size_t)elen > rem)
+         return false;
+      rp  += elen;
+      rem -= elen;
+   }
+
+   used = (size_t)(rp - src);
+   if (!consumed && used != len)
+      return false;
+   if (consumed)
+      *consumed = used;
+
+   if (!st)
+      return true;
+
+   memset(st->queue, 0, sizeof(st->queue));
+   memset(st->held, 0, sizeof(st->held));
+
+   rp = src + 4u;
+   for (i = 0u; i < (size_t)qcount; i++)
+   {
+      uint16_t elen;
+      st->queue[i].tick = link_take64(&rp);
+      st->queue[i].from = (unsigned)link_take32(&rp);
+      elen              = link_take16(&rp);
+      st->queue[i].len  = elen;
+      if (elen > 0u)
+      {
+         memcpy(st->queue[i].msg, rp, elen);
+         rp += elen;
+      }
+   }
+   st->queue_count = (size_t)qcount;
+
+   for (i = 0u; i < (size_t)hcount; i++)
+   {
+      uint16_t elen;
+      st->held[i].stamp = link_take64(&rp);
+      st->held[i].to    = (unsigned)link_take32(&rp);
+      elen              = link_take16(&rp);
+      st->held[i].len   = elen;
+      if (elen > 0u)
+      {
+         memcpy(st->held[i].msg, rp, elen);
+         rp += elen;
+      }
+   }
+   st->held_count = (size_t)hcount;
+
+   return true;
+}
